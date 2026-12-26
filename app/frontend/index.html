@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>ShackPulse — Internal Project Tracker</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 30px; }
+    .badge { padding: 4px 10px; border-radius: 6px; background: #2563eb; font-size: 13px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 20px; background: #1e293b; }
+    th, td { padding: 12px; border: 1px solid #334155; text-align: left; }
+    th { background: #334155; }
+  </style>
+</head>
+<body>
+  <h1>ShackPulse Project Tracker <span id="env" class="badge">Loading...</span></h1>
+  <table>
+    <thead>
+      <tr><th>ID</th><th>Project</th><th>Client</th><th>Owner</th><th>Health</th><th>Budget</th></tr>
+    </thead>
+    <tbody id="projects-body"></tbody>
+  </table>
+
+  <script>
+    fetch('/api/projects')
+      .then(res => res.json())
+      .then(data => {
+        document.getElementById('env').innerText = data.environment.toUpperCase();
+        const rows = data.projects.map(p =>
+          `<tr><td>${p.id}</td><td>${p.name}</td><td>${p.client}</td><td>${p.owner}</td><td>${p.health}</td><td>${p.budget}</td></tr>`
+        ).join('');
+        document.getElementById('projects-body').innerHTML = rows;
+      });
+  </script>
+</body>
+</html>
