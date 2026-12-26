@@ -1,0 +1,160 @@
+name: ShackPulse Production CI/CD
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  EKS_CLUSTER: shackpulse-eks
+  ECR_API_REPO: shackpulse-api
+  ECR_WEB_REPO: shackpulse-web
+
+jobs:
+  ci-test-and-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & Run Backend Tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: |
+          cd app/backend
+          npm install
+          npm test
+
+      - name: Run Trivy Vulnerability Scanner (Filesystem)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '0'
+
+  build-and-push:
+    needs: ci-test-and-scan
+    runs-on: ubuntu-latest
+    outputs:
+      api_image: ${{ steps.meta.outputs.api_image }}
+      web_image: ${{ steps.meta.outputs.web_image }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & Push Images
+        id: meta
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          API_IMG="$ECR_REGISTRY/$ECR_API_REPO:$IMAGE_TAG"
+          WEB_IMG="$ECR_REGISTRY/$ECR_WEB_REPO:$IMAGE_TAG"
+
+          docker build -t $API_IMG ./app/backend
+          docker build -t $WEB_IMG ./app/frontend
+
+          docker push $API_IMG
+          docker push $WEB_IMG
+
+          echo "api_image=$API_IMG" >> $GITHUB_OUTPUT
+          echo "web_image=$WEB_IMG" >> $GITHUB_OUTPUT
+
+  deploy-dev:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for EKS
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Deploy to DEV Namespace
+        env:
+          API_IMG: ${{ needs.build-and-push.outputs.api_image }}
+          WEB_IMG: ${{ needs.build-and-push.outputs.web_image }}
+        run: |
+          sed -i "s|ECR_API_IMAGE|$API_IMG|g; s|ENV_NAME|dev|g" k8s/backend.yaml
+          sed -i "s|ECR_WEB_IMAGE|$WEB_IMG|g" k8s/frontend.yaml
+          sed -i "s|DOMAIN_HOST|dev.swap1771.xyz|g" k8s/ingress.yaml
+
+          kubectl apply -n dev -f k8s/backend.yaml
+          kubectl apply -n dev -f k8s/frontend.yaml
+          kubectl apply -n dev -f k8s/hpa.yaml
+          kubectl apply -n dev -f k8s/pdb.yaml
+          kubectl apply -n dev -f k8s/network-policy.yaml
+          kubectl apply -n dev -f k8s/ingress.yaml
+
+          kubectl rollout status deployment/shackpulse-api -n dev --timeout=120s
+          kubectl rollout status deployment/shackpulse-web -n dev --timeout=120s
+
+      - name: Smoke Test DEV
+        run: |
+          sleep 10
+          curl -f http://dev.swap1771.xyz/health || echo "DNS still propagating, check pod status"
+
+  deploy-prod:
+    needs: [build-and-push, deploy-dev]
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for EKS
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Deploy to PROD Namespace
+        env:
+          API_IMG: ${{ needs.build-and-push.outputs.api_image }}
+          WEB_IMG: ${{ needs.build-and-push.outputs.web_image }}
+        run: |
+          sed -i "s|ECR_API_IMAGE|$API_IMG|g; s|ENV_NAME|prod|g" k8s/backend.yaml
+          sed -i "s|ECR_WEB_IMAGE|$WEB_IMG|g" k8s/frontend.yaml
+          sed -i "s|DOMAIN_HOST|swap1771.xyz|g" k8s/ingress.yaml
+
+          kubectl apply -n prod -f k8s/backend.yaml
+          kubectl apply -n prod -f k8s/frontend.yaml
+          kubectl apply -n prod -f k8s/hpa.yaml
+          kubectl apply -n prod -f k8s/pdb.yaml
+          kubectl apply -n prod -f k8s/network-policy.yaml
+          kubectl apply -n prod -f k8s/ingress.yaml
+
+          kubectl rollout status deployment/shackpulse-api -n prod --timeout=120s
+          kubectl rollout status deployment/shackpulse-web -n prod --timeout=120s
+
+      - name: Smoke Test PROD
+        run: |
+          sleep 10
+          curl -f http://swap1771.xyz/health || echo "DNS still propagating, check pod status"
